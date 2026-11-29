@@ -931,8 +931,22 @@ function showItemHistory(id) {
     <div class="btn-row mt">
       <button class="btn ghost" onclick="this.closest('.modal-bg').remove()">关闭</button>
       <button class="btn" onclick="this.closest('.modal-bg').remove(); showEditItem('${it.id}')">✏️ 编辑分类 / 所在区域</button>
+      <button class="btn danger" onclick="deleteItem('${it.id}')">🗑 删除物品</button>
     </div>
   `);
+}
+async function deleteItem(id) {
+  const it = STATE.items.find(x => x.id === id);
+  if (!it) return;
+  if (STATE.me.role !== 'admin') return toast('仅管理员可删除物品', 'warning');
+  if (!confirm(`⚠️ 确定删除物品「${it.name}」（现存 ${it.qty} ${it.unit}）？\n\n删除后物品从清单消失、无法入库出库；历史流水会保留。有未处理的出库/报损申请会自动驳回。`)) return;
+  try {
+    await api('/items', 'POST', { action: 'delete', id });
+    document.querySelector('.modal-bg')?.remove();
+    toast(`已删除「${it.name}」`, 'success');
+    await refreshState();
+    renderTab(STATE.tab);
+  } catch (e) { toast(e.message, 'error'); }
 }
 function filterItems() {
   const q = document.getElementById('itemSearch').value.trim().toLowerCase();
@@ -1138,7 +1152,7 @@ function renderInbound() {
           ${cats().map(c => `<option value="${c}">${c}</option>`).join('')}
         </select>
       </div>
-      <div class="text-light mb">管理员入库立即生效并记录流水；授权人员提交后等管理员审批。先选分类区域，再录入物品。</div>
+      <div class="text-light mb">入库无需审批，提交后立即生效并记录流水；1 分钟内重复入库同一物品会提醒确认。先选分类区域，再录入物品。</div>
       <div id="inboundList" class="batch-list">${inboundRowHtml(0, true)}</div>
       <button type="button" class="batch-add" onclick="addInboundRow()">＋ 添加一种物品</button>
       <div class="btn-row">
@@ -1243,9 +1257,7 @@ async function doInbound() {
       r = await api('/inbound', 'POST', payload);
     }
     const kindTxt = INB.kind === 'return' ? '活动退回入库' : '入库';
-    if (r.pending) {
-      toast(`${kindTxt}申请已提交（${r.count} 种），等管理员审批`, 'success');
-    } else if (items.length === 1) {
+    if (items.length === 1) {
       const x = r.results[0];
       toast(`${kindTxt}成功！${x.name} 从 ${x.before} → ${x.after} ${x.unit}${x.created ? '（已自动建档）' : ''}`, 'success');
     } else {
@@ -1303,7 +1315,7 @@ function renderApply() {
         <button class="btn" onclick="submitApply()">✓ 提交申请（共 <span id="applyCount">1</span> 种）</button>
         <button type="button" class="btn ghost small" onclick="resetApplyRows()">清空</button>
       </div>
-      <div class="text-light mt">先选分类区域再选物品（常用物品排前面）。授权人员提交后等管理员审批，批准后立即扣库存；管理员免审批直接生效。需报损的物品只能用「💔 报损」方式出库；采买可填基本信息里还没有的新物品，库存充足的物品采买会被系统自动驳回。</div>
+      <div class="text-light mt">先选分类区域再选物品（常用物品排前面）。出库/报损提交后等管理员审批，批准后扣库存；入库页免审批直接生效。需报损的物品只能用「💔 报损」方式出库；采买需填写规格/规模和数量，可附物品链接，库存充足的物品采买会被系统自动驳回。</div>
     </div>
 
     <div class="card">
@@ -1352,12 +1364,16 @@ function applyRowHtml(idx, type, isFirst) {
         <input class="ap_buy_name" placeholder="可填基本信息里没有的新物品">
       </div>
       <div class="field-row" style="display:${isBuy ? 'flex' : 'none'}">
-        <label>规格</label>
-        <input class="ap_buy_spec" placeholder="选填">
+        <label>规格/规模</label>
+        <input class="ap_buy_spec" placeholder="必填，如：A4 70g 500张/包">
       </div>
       <div class="field-row" style="display:${isBuy ? 'flex' : 'none'}">
         <label>单位</label>
         <input class="ap_buy_unit" value="件">
+      </div>
+      <div class="field-row" style="display:${isBuy ? 'flex' : 'none'}">
+        <label>物品链接<span class="optional-tag">选填</span></label>
+        <input class="ap_buy_link" placeholder="选填：商品购买链接（淘宝/京东/拼多多）">
       </div>
       <div class="field-row">
         <label>数量</label>
@@ -1454,9 +1470,15 @@ async function submitApply() {
         row.querySelector('.ap_buy_name').focus();
         return toast('请填写需要采买的物品名', 'warning');
       }
+      const spec = row.querySelector('.ap_buy_spec').value.trim();
+      if (!spec) {
+        row.querySelector('.ap_buy_spec').focus();
+        return toast(`请填写「${name}」的规格/规模`, 'warning');
+      }
       buyItems.push({
         itemName: name,
-        spec: row.querySelector('.ap_buy_spec').value.trim(),
+        spec,
+        link: (row.querySelector('.ap_buy_link') || {}).value ? row.querySelector('.ap_buy_link').value.trim() : '',
         unit: row.querySelector('.ap_buy_unit').value.trim() || '件',
         qty, reason,
       });
@@ -1533,14 +1555,18 @@ function renderApprove() {
   const recent = STATE.requests.filter(r => r.status !== 'pending').slice(0, 10);
   return `
     <div class="card">
-      <h2>⏳ 待审批（${pending.length}）</h2>
+      <div class="flex between">
+        <h2>⏳ 待审批（${pending.length}）</h2>
+        ${pending.length ? `<button class="btn success" onclick="approveAll()">⚡ 一键全部同意</button>` : ''}
+      </div>
       ${pending.length ? pending.map(r => `
         <div style="padding: 12px; border: 1px solid var(--border); border-radius: 8px; margin-bottom: 10px;">
           <div class="flex between mb">
             <div><span class="tag ${r.type}">${typeText(r.type)}</span> <b>${escapeHtml(r.itemName)}</b> × ${r.qty} ${escapeHtml(r.unit)}</div>
             <div class="text-light">${fmtTime(r.time)}</div>
           </div>
-          <div class="text-light mb">申请人：<b>${escapeHtml(r.applicant)}</b> · 原因：${escapeHtml(r.reason || '无')}</div>
+          <div class="text-light mb">申请人：<b>${escapeHtml(r.applicant)}</b> · 数量：${r.qty} ${escapeHtml(r.unit)}${r.spec ? ' · 规格：' + escapeHtml(r.spec) : ''} · 原因：${escapeHtml(r.reason || '无')}</div>
+          ${r.link ? `<div class="mb" style="font-size:13px">🔗 <a href="${escapeHtml(r.link)}" target="_blank" rel="noopener" style="color:var(--primary);word-break:break-all">物品链接（点击打开）</a></div>` : ''}
           ${r.type !== 'buy' && r.currentQty != null ? `<div class="text-light mb">当前库存：${r.currentQty} ${escapeHtml(r.unit)}${r.type === 'in' ? ' → 批准后 +' + r.qty : ' → 批准后 -' + r.qty}</div>` : ''}
           ${r.type === 'in' && r.newItem ? `<div class="text-light mb">🆕 新物品入库（批准后自动建档：${escapeHtml(r.newItem.name)}${r.newItem.needDamage ? '，需报损' : ''}${r.newItem.category ? '，已选分类：' + escapeHtml(r.newItem.category) : '，<b>未选分类</b>'}）</div>` : ''}
           ${r.type === 'in' ? `
@@ -1567,7 +1593,8 @@ function renderApprove() {
             <div><span class="tag in">采买</span> <b>${escapeHtml(r.itemName)}</b> × ${r.qty} ${escapeHtml(r.unit)}</div>
             <div class="text-light">${fmtTime(r.time)}</div>
           </div>
-          <div class="text-light mb">申请人：<b>${escapeHtml(r.applicant)}</b> · 审批人：${escapeHtml(r.approver || '-')}${r.reason ? ' · 用途：' + escapeHtml(r.reason) : ''}</div>
+          <div class="text-light mb">申请人：<b>${escapeHtml(r.applicant)}</b> · 数量：${r.qty} ${escapeHtml(r.unit)}${r.spec ? ' · 规格：' + escapeHtml(r.spec) : ''} · 审批人：${escapeHtml(r.approver || '-')}${r.reason ? ' · 用途：' + escapeHtml(r.reason) : ''}</div>
+          ${r.link ? `<div class="mb" style="font-size:13px">🔗 <a href="${escapeHtml(r.link)}" target="_blank" rel="noopener" style="color:var(--primary);word-break:break-all">物品链接（点击打开）</a></div>` : ''}
           <div class="btn-row"><button class="btn success" onclick="buyDone('${r.id}')">📦 登记到货入库</button></div>
         </div>`).join('')}
     </div>` : ''}
@@ -1622,6 +1649,19 @@ async function approveReq(id, action) {
     renderTab(STATE.tab);
   } catch (e) { toast(e.message, 'error'); }
 }
+async function approveAll() {
+  const pend = STATE.requests.filter(r => r.status === 'pending');
+  if (!pend.length) return toast('暂无待审批申请', 'warning');
+  if (!confirm(`将一次性批准全部 ${pend.length} 条待审批申请（出库库存不足的会自动驳回，不会扣库存），确认？`)) return;
+  try {
+    const r = await api('/approve', 'POST', { action: 'approve_all' });
+    let msg = `⚡ 已批准 ${r.approved} 条`;
+    if (r.rejected) msg += `，自动驳回 ${r.rejected} 条（${(r.notes || []).join('；')}）`;
+    toast(msg, r.rejected ? 'warning' : 'success');
+    await refreshState();
+    renderTab(STATE.tab);
+  } catch (e) { toast(e.message, 'error'); }
+}
 /* —— 分类区域管理（仅管理员） —— */
 async function catApi(payload) {
   const r = await api('/cats', 'POST', payload);
@@ -1657,7 +1697,8 @@ async function buyDone(id) {
   ).join('');
   modal(`
     <h3>🛒 采买入库</h3>
-    <div class="text-light mb">采买：${escapeHtml(r.itemName)} × ${r.qty} ${escapeHtml(r.unit)}（申请人：${escapeHtml(r.applicant)}）</div>
+    <div class="text-light mb">采买：${escapeHtml(r.itemName)} × ${r.qty} ${escapeHtml(r.unit)}${r.spec ? ' · 规格：' + escapeHtml(r.spec) : ''}（申请人：${escapeHtml(r.applicant)}）</div>
+    ${r.link ? `<div class="mb" style="font-size:13px">🔗 <a href="${escapeHtml(r.link)}" target="_blank" rel="noopener" style="color:var(--primary);word-break:break-all">物品链接（点击打开）</a></div>` : ''}
     <div class="row"><label>入库方式</label>
       <select id="bd_mode" onchange="toggleBuyDoneMode()">
         <option value="existing">入库到现有物品</option>
@@ -2193,7 +2234,7 @@ function renderSettings() {
           </tr>
         `).join('')}</tbody>
       </table></div>
-      <div class="text-light" style="font-size:12px;margin-top:8px">权限说明：<b>管理员</b>——物品档案增删改、库存盘点、数据导出、人员管理，出入库免审批；<b>授权入库人员</b>——可入库/出库（需管理员审批）；<b>普通老师</b>——可提出出库/报损/采买申请（需审批），仅能查看自己的记录，不可删改任何历史单据。</div>
+      <div class="text-light" style="font-size:12px;margin-top:8px">权限说明：<b>管理员</b>——物品档案增删改（含删除物品）、库存盘点、数据导出、人员管理、一键审批，出入库免审批；<b>授权入库人员</b>——可入库（免审批直接生效）/出库（需管理员审批）；<b>普通老师</b>——可提出出库/报损/采买申请（需审批），仅能查看自己的记录，不可删改任何历史单据。</div>
     </div>` : ''}
 
     ${isAdmin ? `
