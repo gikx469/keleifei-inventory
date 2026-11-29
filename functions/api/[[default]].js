@@ -233,7 +233,7 @@ function findDupMsg(db, user, type, rows) {
   for (const r of rows) {
     const pid = r.itemId || '';
     const recent = (db.logs || []).find(l => l.type === type && (l.itemId || '') === pid
-      && l.qty === Number(r.qty) && parseT(l.time) > 0 && nowMs - parseT(l.time) >= 0 && nowMs - parseT(l.time) < 60000);
+      && Number(l.qty) === Number(r.qty) && parseT(l.time) > 0 && nowMs - parseT(l.time) >= 0 && nowMs - parseT(l.time) < 60000);
     if (recent) return `「${recent.itemName} × ${r.qty}」刚在 1 分钟内由 ${recent.person} ${T}过（${recent.time}），请确认不是重复录入`;
   }
   const todayStr = today();
