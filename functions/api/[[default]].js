@@ -227,6 +227,15 @@ function findDupMsg(db, user, type, rows) {
     if (seen.has(k)) return `本次提交里「${r.name} × ${r.qty}」出现了多次，请确认是否写错`;
     seen.add(k);
   }
+  // 1 分钟内同一物品刚操作过（任意操作人）：提醒防手抖重复录入
+  const nowMs = Date.now();
+  const parseT = s => new Date(String(s || '').replace(/-/g, '/')).getTime();
+  for (const r of rows) {
+    const pid = r.itemId || '';
+    const recent = (db.logs || []).find(l => l.type === type && (l.itemId || '') === pid
+      && l.qty === Number(r.qty) && parseT(l.time) > 0 && nowMs - parseT(l.time) >= 0 && nowMs - parseT(l.time) < 60000);
+    if (recent) return `「${recent.itemName} × ${r.qty}」刚在 1 分钟内由 ${recent.person} ${T}过（${recent.time}），请确认不是重复录入`;
+  }
   const todayStr = today();
   for (const r of rows) {
     const pid = r.itemId || '';
@@ -656,48 +665,8 @@ export async function onRequest(context) {
     const dupMsg = findDupMsg(db, user, 'in', dupRows);
     if (dupMsg && !body.confirm) return json({ needConfirm: true, msg: dupMsg });
 
-    // 授权人员：入库需管理员审批 → 生成待审批的入库申请
-    if (!isAdmin(user)) {
-      for (const row of items) {
-        const newName = String(row.newName || '').trim();
-        let it = null;
-        if (newName) {
-          const spec0 = String(row.spec || '').trim();
-          it = db.items.find(x => x.name === newName && String(x.spec || '') === spec0);
-        } else {
-          it = db.items.find(x => x.id === row.itemId);
-          if (!it) return ERR('物品不存在: ' + row.itemId);
-        }
-        const qty = Number(row.qty);
-        if (!qty || qty <= 0) return ERR(`「${newName || (it ? it.name : '物品')}」数量必须大于 0`);
-        db.requests.push({
-          id: uid(), type: 'in',
-          sub: isReturn ? 'return' : '',
-          itemId: it ? it.id : '',
-          itemName: newName || it.name,
-          spec: String(row.spec || '').trim() || (it ? it.spec : ''),
-          unit: (newName ? String(row.unit || '').trim() : '') || (it ? it.unit : '件'),
-          currentQty: it ? Number(it.qty) : 0,
-          qty,
-          reason: String(row.remark || '').trim(),
-          newItem: (newName && !it) ? {
-            name: newName, spec: String(row.spec || '').trim(),
-            unit: String(row.unit || '').trim() || '件',
-            minQty: Math.max(0, Number(row.minQty) || 0),
-            category: String(row.category || '').trim(),
-            location: String(row.location || '').trim(),
-            needDamage: !!row.needDamage,
-          } : null,
-          applicantId: user.id, applicant: user.name,
-          time: nowStr(), status: 'pending',
-          approver: '', approveTime: '', note: '', doneTime: '', doneQty: null, doneItemId: '',
-        });
-      }
-      await saveDb(kv, db);
-      return json({ ok: true, count: items.length, pending: true });
-    }
-
-    // 管理员：免审批直接入库
+    // 入库免审批（需求：入库不需要审批）：所有有入库权限的人提交后立即生效
+    // 归还入库（活动退回）仍然只能选择库存已有的物品
     const results = [];
     for (const row of items) {
       let it = null;
@@ -886,18 +855,22 @@ export async function onRequest(context) {
     const pendingCount0 = rows.length;
     for (const row of rows) {
       const name = String(row.itemName || '').trim();
+      const spec = String(row.spec || '').trim();
+      const link = String(row.link || '').trim();
       const qty = Number(row.qty);
       if (!name) return ERR('请填写需要采买的物品名称');
+      if (!spec) return ERR(`「${name}」请填写物品规格/规模（如：A4 70g 500张/包）`);
       if (!qty || qty <= 0) return ERR(`「${name}」数量必须大于 0`);
       // 库存校验：物品档案里已有该物品且库存充足 → 系统自动驳回
       const exist = db.items.find(x => x.name === name);
       if (exist && Number(exist.qty) >= qty) {
         db.requests.push({
           id: uid(), type: 'buy', itemId: exist.id, itemName: name,
-          spec: exist.spec || String(row.spec || '').trim(),
+          spec: exist.spec || spec,
           unit: exist.unit || String(row.unit || '').trim() || '件',
           currentQty: Number(exist.qty), qty,
           reason: String(row.reason || '').trim(),
+          link,
           applicantId: user.id, applicant: user.name,
           time: nowStr(), status: 'rejected', approver: '系统', approveTime: nowStr(),
           note: '当前库存充足，请直接出库',
@@ -908,10 +881,11 @@ export async function onRequest(context) {
       }
       db.requests.push({
         id: uid(), type: 'buy', itemId: '', itemName: name,
-        spec: String(row.spec || '').trim(),
+        spec,
         unit: String(row.unit || '').trim() || '件',
         currentQty: null, qty,
         reason: String(row.reason || '').trim(),
+        link,
         applicantId: user.id, applicant: user.name,
         time: nowStr(), status: 'pending',
         approver: '', approveTime: '', note: '', doneTime: '', doneQty: null, doneItemId: '',
@@ -937,6 +911,76 @@ export async function onRequest(context) {
   if (path === '/api/approve' && method === 'POST') {
     if (!user) return needLogin();
     if (!isAdmin(user)) return json({ error: '需要管理员权限' }, 403);
+
+    // 一键审批：批量批准所有待审批申请（库存不足的自动驳回，不入库）
+    if (body.action === 'approve_all') {
+      const pend = db.requests.filter(x => x.status === 'pending');
+      let ok = 0, rejected = 0;
+      const notes = [];
+      for (const r of pend) {
+        try {
+          if (r.type === 'buy') {
+            r.status = 'approved'; r.approveTime = nowStr(); r.approver = user.name;
+            ok++;
+          } else if (r.type === 'in') {
+            let it = r.itemId ? db.items.find(x => x.id === r.itemId) : null;
+            if (!it && r.newItem && r.newItem.name) {
+              const nspec = String(r.newItem.spec || '');
+              it = db.items.find(x => x.name === r.newItem.name && String(x.spec || '') === nspec);
+              if (!it) {
+                it = {
+                  id: uid(), code: nextCode(db),
+                  name: r.newItem.name, spec: nspec,
+                  category: ensureCat(db, r.newItem.category),
+                  unit: String(r.newItem.unit || '').trim() || '件',
+                  qty: 0, minQty: Math.max(0, Number(r.newItem.minQty) || 0),
+                  needDamage: !!r.newItem.needDamage,
+                  createdAt: today(),
+                };
+                db.items.push(it);
+              }
+            }
+            if (!it) throw new Error('物品已被删除');
+            const before = Number(it.qty);
+            it.qty = before + Number(r.qty);
+            db.logs.push({
+              id: uid(), time: nowStr(), type: 'in', sub: r.sub || '', itemId: it.id, itemName: it.name,
+              spec: it.spec, unit: it.unit,
+              before, qty: Number(r.qty), after: it.qty,
+              person: r.applicant,
+              remark: (r.sub === 'return' ? '活动退回 · ' : '') + `一键审批通过 · ${r.reason || '入库'}`,
+            });
+            r.status = 'approved'; r.approveTime = nowStr(); r.approver = user.name;
+            ok++;
+          } else if (r.type === 'out' || r.type === 'damage') {
+            const it = db.items.find(x => x.id === r.itemId);
+            if (!it) throw new Error('物品已被删除');
+            if (r.qty > Number(it.qty)) throw new Error(`库存不足（现存 ${it.qty} ${it.unit}）`);
+            const before = Number(it.qty);
+            it.qty = before - r.qty;
+            db.logs.push({
+              id: uid(), time: nowStr(), type: r.type, itemId: it.id, itemName: it.name,
+              spec: it.spec, unit: it.unit,
+              before, qty: r.qty, after: it.qty,
+              person: r.applicant,
+              remark: `一键审批通过 · ${r.reason || (r.type === 'out' ? '出库' : '报损')}`,
+            });
+            r.status = 'approved'; r.approveTime = nowStr(); r.approver = user.name;
+            ok++;
+          } else {
+            throw new Error('未知类型');
+          }
+        } catch (e) {
+          r.status = 'rejected'; r.approveTime = nowStr();
+          r.approver = user.name; r.note = '一键审批：' + (e && e.message || '自动驳回');
+          rejected++;
+          notes.push(`${r.itemName}：${e && e.message || '驳回'}`);
+        }
+      }
+      await saveDb(kv, db);
+      return json({ ok: true, approved: ok, rejected, notes });
+    }
+
     const r = db.requests.find(x => x.id === body.id);
     if (!r) return ERR('申请不存在');
     if (r.status !== 'pending') return ERR('该申请已处理');
