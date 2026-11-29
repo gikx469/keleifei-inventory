@@ -1097,7 +1097,7 @@ function inboundRowHtml(idx, isFirst) {
       </div>
       <div class="field-row in_new_fields" style="display:none">
         <label>分类</label>
-        <select class="in_new_cat">${catOptions(cat)}<option value="">由管理员审批时填写</option></select>
+        <select class="in_new_cat">${catOptions(cat)}</select>
       </div>
       <div class="field-row in_new_fields" style="display:none">
         <label>所在区域<span class="optional-tag">选填</span></label>
@@ -2071,8 +2071,8 @@ function exportBuyCsv() {
   const rows = STATE.requests.filter(r => r.type === 'buy');
   if (!rows.length) { toast('暂无采买记录可导出', 'warning'); return; }
   downloadCsv('采买报表',
-    ['申请时间', '物品名称', '规格', '单位', '申请数量', '申请时库存', '用途说明', '申请人', '状态', '审批人', '审批时间', '备注', '完成时间'],
-    rows.map(r => [fmtTime(r.time), r.itemName, r.spec || '', r.unit, r.qty, r.currentQty == null ? '' : r.currentQty, r.reason || '', r.applicant, statusText(r.status), r.approver || '', r.approveTime ? fmtTime(r.approveTime) : '', r.note || '', r.doneTime ? fmtTime(r.doneTime) : '']));
+    ['申请时间', '物品名称', '规格', '单位', '申请数量', '申请时库存', '用途说明', '物品链接', '申请人', '状态', '审批人', '审批时间', '备注', '完成时间'],
+    rows.map(r => [fmtTime(r.time), r.itemName, r.spec || '', r.unit, r.qty, r.currentQty == null ? '' : r.currentQty, r.reason || '', r.link || '', r.applicant, statusText(r.status), r.approver || '', r.approveTime ? fmtTime(r.approveTime) : '', r.note || '', r.doneTime ? fmtTime(r.doneTime) : '']));
   toast('🛒 采买报表已开始下载', 'success');
 }
 
